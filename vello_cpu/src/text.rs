@@ -1,5 +1,9 @@
 use crate::core::alignment;
 use crate::core::text::{Alignment, Ellipsis, Shaping, Wrapping};
+// min_bounds() を呼ぶためにトレイトをスコープへ（paragraph モジュールと名前衝突しないよう匿名）。
+use crate::core::text::Paragraph as _;
+// to_path() を呼ぶための kurbo Shape トレイト。
+use vello_cpu::kurbo::Shape as _;
 use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
 use crate::graphics::text::cache::{self, Cache};
 use crate::graphics::text::cosmic_text;
@@ -43,14 +47,29 @@ impl Pipeline {
         paragraph: &paragraph::Weak,
         position: Point,
         color: Color,
+        clip_bounds: Rectangle,
         renderer: &mut vello_cpu::RenderContext,
         transformation: Transformation,
     ) {
+        let __tp = crate::spica_perf_on().then(std::time::Instant::now);
         let Some(paragraph) = paragraph.upgrade() else {
             return;
         };
 
         let mut font_system = font_system().write().expect("Write font system");
+        if let Some(t) = __tp {
+            crate::spica_text_add_pre(t.elapsed().as_nanos() as f64 / 1000.0);
+        }
+
+        // テキストが clip_bounds に収まるならクリップ省略（溢れ＝マーキー等のみ張る）。
+        let min = paragraph.min_bounds();
+        let needs_clip = (min.width > clip_bounds.width + 0.5
+            || min.height > clip_bounds.height + 0.5)
+            && !crate::spica_noclip();
+        if needs_clip {
+            renderer
+                .push_clip_path(&crate::into_rect(clip_bounds * transformation).to_path(crate::ACCURACY));
+        }
 
         draw(
             font_system.raw(),
@@ -61,6 +80,10 @@ impl Pipeline {
             renderer,
             transformation,
         );
+
+        if needs_clip {
+            renderer.pop_clip_path();
+        }
     }
 
     pub fn draw_editor(
@@ -101,11 +124,13 @@ impl Pipeline {
         shaping: Shaping,
         wrapping: Wrapping,
         ellipsis: Ellipsis,
+        clip_bounds: Rectangle,
         renderer: &mut vello_cpu::RenderContext,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
 
+        let __tp = crate::spica_perf_on().then(std::time::Instant::now);
         let mut font_system = font_system().write().expect("Write font system");
         let font_system = font_system.raw();
 
@@ -122,6 +147,9 @@ impl Pipeline {
         };
 
         let (_, entry) = self.cache.get_mut().allocate(font_system, key);
+        if let Some(t) = __tp {
+            crate::spica_text_add_pre(t.elapsed().as_nanos() as f64 / 1000.0);
+        }
 
         let width = entry.min_bounds.width;
         let height = entry.min_bounds.height;
@@ -138,6 +166,15 @@ impl Pipeline {
             alignment::Vertical::Bottom => bounds.y - height,
         };
 
+        // テキストが自身の widget 境界に収まるならクリップ省略（layer全体のクリップは別に効くので
+        // per-item クリップは widget 溢れ防止専用）。溢れる時だけクリップを張る。クリップは
+        // strip生成で重い（毎item ~24µs）ため、収まるラベルで省くと text を大幅に削れる。
+        let needs_clip = (width > bounds.width + 0.5 || height > bounds.height + 0.5)
+            && !crate::spica_noclip();
+        if needs_clip {
+            renderer.push_clip_path(&crate::into_rect(clip_bounds).to_path(crate::ACCURACY));
+        }
+
         draw(
             font_system,
             &mut self.glyph_cache,
@@ -147,6 +184,10 @@ impl Pipeline {
             renderer,
             transformation,
         );
+
+        if needs_clip {
+            renderer.pop_clip_path();
+        }
     }
 
     pub fn draw_raw(
@@ -187,19 +228,42 @@ fn draw(
 ) {
     let position = position * transformation;
 
+    // Spica計測: text内訳（swash生成 / physical計算 / glyphキャッシュ参照(+miss時ラスタライズ) / vello記録）。
+    let perf = crate::spica_perf_on();
+    let __td = perf.then(std::time::Instant::now);
+    let __ts = perf.then(std::time::Instant::now);
     let mut swash = cosmic_text::SwashCache::new();
+    let swash_us = if perf {
+        __ts.unwrap().elapsed().as_nanos() as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let (mut phys_us, mut look_us, mut rec_us) = (0.0f64, 0.0f64, 0.0f64);
+    let mut nglyph = 0u64;
 
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
+            nglyph += 1;
+            let __t = perf.then(std::time::Instant::now);
             let physical_glyph =
                 glyph.physical((position.x, position.y), transformation.scale_factor());
+            if perf {
+                phys_us += __t.unwrap().elapsed().as_nanos() as f64 / 1000.0;
+            }
 
-            if let Some((pixmap, placement)) = glyph_cache.allocate(
+            let __t = perf.then(std::time::Instant::now);
+            let allocated = glyph_cache.allocate(
                 physical_glyph.cache_key,
                 glyph.color_opt.map(from_color).unwrap_or(color),
                 font_system,
                 &mut swash,
-            ) {
+            );
+            if perf {
+                look_us += __t.unwrap().elapsed().as_nanos() as f64 / 1000.0;
+            }
+
+            let __t = perf.then(std::time::Instant::now);
+            if let Some((pixmap, placement)) = allocated {
                 // TODO
                 let _opacity =
                     color.a * glyph.color_opt.map(|c| c.a() as f32 / 255.0).unwrap_or(1.0);
@@ -219,10 +283,13 @@ fn draw(
                         + run.line_y * transformation.scale_factor(),
                 };
 
-                renderer.set_transform(vello_cpu::kurbo::Affine::translate((
-                    f64::from(position.x),
-                    f64::from(position.y),
-                )));
+                renderer.set_transform(
+                    crate::render_off()
+                        * vello_cpu::kurbo::Affine::translate((
+                            f64::from(position.x),
+                            f64::from(position.y),
+                        )),
+                );
 
                 renderer.fill_rect(&crate::into_rect(Rectangle {
                     x: 0.0,
@@ -233,7 +300,14 @@ fn draw(
 
                 renderer.reset_transform();
             }
+            if perf {
+                rec_us += __t.unwrap().elapsed().as_nanos() as f64 / 1000.0;
+            }
         }
+    }
+    if perf {
+        let tdraw_us = __td.unwrap().elapsed().as_nanos() as f64 / 1000.0;
+        crate::spica_text_add(swash_us, phys_us, look_us, rec_us, tdraw_us, nglyph);
     }
 }
 

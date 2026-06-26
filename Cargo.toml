@@ -239,7 +239,8 @@ tracing = "0.1"
 two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }
 unicode-segmentation = "1.0"
 url = "2.5"
-vello_cpu = { version = "0.0.8", default-features = false, features = ["std", "u8_pipeline"] }
+# Spica: multithreading を常時コンパイルイン（実行時 num_threads で制御＝SPICA_VELLO_THREADS）。
+vello_cpu = { version = "0.0.8", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 vello_common = { version = "0.0.8", default-features = false }
 wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4.2"

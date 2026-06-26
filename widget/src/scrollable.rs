@@ -559,6 +559,10 @@ where
     ) {
         const AUTOSCROLL_DEADZONE: f32 = 20.0;
         const AUTOSCROLL_SMOOTHNESS: f32 = 1.5;
+        // Spica注記2: ホイール（ライン入力）のスムーズスクロール。目標オフセットへ時間ベースで
+        // 近づける速さ。大きいほど機敏（=イージングが弱い）。1フレームの追従率 = 1-exp(-SPEED*dt)
+        // （リフレッシュ非依存）。
+        const WHEEL_GLIDE_SPEED: f32 = 18.0;
 
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
@@ -601,19 +605,33 @@ where
                                 return;
                             };
 
+                            // Spica注記4: ドラッグ先の絶対オフセットを求める（scroll_y_to が一旦 offset を設定）。
+                            let prev = (state.offset_x, state.offset_y);
                             state.scroll_y_to(
                                 scrollbar.scroll_percentage_y(scroller_grabbed_at, cursor_position),
                                 bounds,
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            if smooth_scroll_enabled() {
+                                // glide の目標にして滑らかに追従（実オフセットは prev に戻す）。
+                                let target = Vector::new(
+                                    state.offset_x.absolute(bounds.width, content_bounds.width),
+                                    state.offset_y.absolute(bounds.height, content_bounds.height),
+                                );
+                                state.offset_x = prev.0;
+                                state.offset_y = prev.1;
+                                state.glide_target = Some(target);
+                                shell.request_redraw();
+                            } else {
+                                let _ = notify_scroll(
+                                    state,
+                                    &self.on_scroll,
+                                    bounds,
+                                    content_bounds,
+                                    shell,
+                                );
+                            }
 
                             shell.capture_event();
                         }
@@ -663,19 +681,32 @@ where
                         };
 
                         if let Some(scrollbar) = scrollbars.x {
+                            let prev = (state.offset_x, state.offset_y);
                             state.scroll_x_to(
                                 scrollbar.scroll_percentage_x(scroller_grabbed_at, cursor_position),
                                 bounds,
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            if smooth_scroll_enabled() {
+                                // glide の目標にして滑らかに追従（実オフセットは prev に戻す）。
+                                let target = Vector::new(
+                                    state.offset_x.absolute(bounds.width, content_bounds.width),
+                                    state.offset_y.absolute(bounds.height, content_bounds.height),
+                                );
+                                state.offset_x = prev.0;
+                                state.offset_y = prev.1;
+                                state.glide_target = Some(target);
+                                shell.request_redraw();
+                            } else {
+                                let _ = notify_scroll(
+                                    state,
+                                    &self.on_scroll,
+                                    bounds,
+                                    content_bounds,
+                                    shell,
+                                );
+                            }
                         }
 
                         shell.capture_event();
@@ -790,7 +821,10 @@ where
                         return;
                     }
 
-                    let delta = match *delta {
+                    // Spica注記2/3: ライン入力（マウスホイール）はスムーズスクロール（glide）＋
+                    // SPICA_WHEEL_LINE_PX 量、ピクセル入力（トラックパッド等）は即時
+                    // （既に滑らかなので二重平滑化を避ける）。
+                    let (delta, smooth) = match *delta {
                         mouse::ScrollDelta::Lines { x, y } => {
                             let is_shift_pressed = state.keyboard_modifiers.shift();
 
@@ -807,21 +841,43 @@ where
                                 Vector::new(y, x)
                             };
 
-                            // TODO: Configurable speed/friction (?)
-                            -movement * 60.0
+                            (-movement * wheel_line_amount(), true)
                         }
-                        mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y),
+                        mouse::ScrollDelta::Pixels { x, y } => (-Vector::new(x, y), false),
                     };
 
-                    state.scroll(self.direction.align(delta), bounds, content_bounds);
+                    let aligned = self.direction.align(delta);
 
-                    let has_scrolled =
-                        notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+                    if smooth && smooth_scroll_enabled() {
+                        // 目標オフセットを積み上げ、RedrawRequested で時間ベースに追従させる。
+                        let max_x = (content_bounds.width - bounds.width).max(0.0);
+                        let max_y = (content_bounds.height - bounds.height).max(0.0);
+                        let cur = Vector::new(
+                            state.offset_x.absolute(bounds.width, content_bounds.width),
+                            state.offset_y.absolute(bounds.height, content_bounds.height),
+                        );
+                        let base = state.glide_target.unwrap_or(cur);
+                        let target = Vector::new(
+                            (base.x + aligned.x).clamp(0.0, max_x),
+                            (base.y + aligned.y).clamp(0.0, max_y),
+                        );
+                        // 端で動けないなら glide せず親へバブリングさせる（従来の挙動）。
+                        if (target.x - cur.x).abs() > 0.5 || (target.y - cur.y).abs() > 0.5 {
+                            state.glide_target = Some(target);
+                            shell.capture_event();
+                            shell.request_redraw();
+                        }
+                    } else {
+                        state.scroll(aligned, bounds, content_bounds);
 
-                    let in_transaction = state.last_scrolled.is_some();
+                        let has_scrolled =
+                            notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
 
-                    if has_scrolled || in_transaction {
-                        shell.capture_event();
+                        let in_transaction = state.last_scrolled.is_some();
+
+                        if has_scrolled || in_transaction {
+                            shell.capture_event();
+                        }
                     }
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
@@ -836,6 +892,9 @@ where
                         current: origin,
                         last_frame: None,
                     };
+                    // Spica注記2: オートスクロール中はホイールglideを破棄（競合防止）。
+                    state.glide_target = None;
+                    state.glide_last_frame = None;
 
                     shell.capture_event();
                     shell.invalidate_layout();
@@ -979,6 +1038,55 @@ where
                                 shell.request_redraw();
                             }
 
+                            return;
+                        }
+                    }
+
+                    // Spica注記2/4: ホイールのスムーズスクロール。目標へ時間ベースで近づける
+                    // （リフレッシュ同期）。
+                    if let Some(target) = state.glide_target {
+                        // タッチ/オートスクロール中は glide を破棄（それらが直接オフセットを
+                        // 毎フレーム動かすため）。スクロールバーのドラッグ中はイージングしたいので破棄しない。
+                        if matches!(
+                            state.interaction,
+                            Interaction::TouchScrolling(_) | Interaction::AutoScrolling { .. }
+                        ) {
+                            state.glide_target = None;
+                            state.glide_last_frame = None;
+                        } else {
+                            let cur = Vector::new(
+                                state.offset_x.absolute(bounds.width, content_bounds.width),
+                                state.offset_y.absolute(bounds.height, content_bounds.height),
+                            );
+                            let diff = target - cur;
+                            if diff.x.abs() < 0.5 && diff.y.abs() < 0.5 {
+                                // 到達: スナップして終了。
+                                state.offset_x = Offset::Absolute(target.x);
+                                state.offset_y = Offset::Absolute(target.y);
+                                state.glide_target = None;
+                                state.glide_last_frame = None;
+                            } else {
+                                // 初回フレームは前回時刻が無いので ~1/60 を仮定（dt=0 で1フレーム
+                                // 無動作になり出だしがカクつくのを防ぐ）。
+                                let dt = state
+                                    .glide_last_frame
+                                    .map(|p| (*now - p).as_secs_f32())
+                                    .unwrap_or(1.0 / 60.0);
+                                state.glide_last_frame = Some(*now);
+                                let factor =
+                                    (1.0 - (-WHEEL_GLIDE_SPEED * dt).exp()).clamp(0.0, 1.0);
+                                // サブピクセルのまま反映（translation 側がアニメ時は丸めない）。
+                                state.offset_x = Offset::Absolute(cur.x + diff.x * factor);
+                                state.offset_y = Offset::Absolute(cur.y + diff.y * factor);
+                                shell.request_redraw();
+                            }
+                            let _ = notify_scroll(
+                                state,
+                                &self.on_scroll,
+                                bounds,
+                                content_bounds,
+                                shell,
+                            );
                             return;
                         }
                     }
@@ -1433,6 +1541,30 @@ where
     }
 }
 
+/// Spica注記3: ホイール1ノッチ(ライン入力)あたりのスクロール量[px]。iced/winit は OS の
+/// 「1度にスクロールする行数」設定を無視して 1ノッチ=1行 扱いにするため、アプリ側が
+/// 環境変数 `SPICA_WHEEL_LINE_PX` にその設定を反映した px を入れ、ここで一度だけ読む。
+/// 未設定なら従来の 60px。
+fn wheel_line_amount() -> f32 {
+    use std::sync::OnceLock;
+    static AMOUNT: OnceLock<f32> = OnceLock::new();
+    *AMOUNT.get_or_init(|| {
+        std::env::var("SPICA_WHEEL_LINE_PX")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(60.0)
+    })
+}
+
+/// Spica注記5: スムーズスクロール（glide イージング）を有効にするか。env `SPICA_SMOOTH_SCROLL="0"`
+/// で無効（即時スクロールに戻す）。CPU描画(vello_cpu)時はアプリが 0 を入れて連続再描画を避ける。
+fn smooth_scroll_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SPICA_SMOOTH_SCROLL").as_deref() != Ok("0"))
+}
+
 fn notify_scroll<Message>(
     state: &mut State,
     on_scroll: &Option<Box<dyn Fn(Viewport) -> Message + '_>>,
@@ -1507,6 +1639,10 @@ struct State {
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
     is_scrollbar_visible: bool,
+    /// Spica注記2/4: ホイール（ライン入力）スムーズスクロールの目標絶対オフセット(x,y)。Noneでアニメ無し。
+    glide_target: Option<Vector>,
+    /// 上記アニメの直近フレーム時刻（時間ベースのイージング用）。
+    glide_last_frame: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1532,6 +1668,8 @@ impl Default for State {
             last_notified: None,
             last_scrolled: None,
             is_scrollbar_visible: true,
+            glide_target: None,
+            glide_last_frame: None,
         }
     }
 }
@@ -1704,18 +1842,26 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) -> Vector {
+        // Spica注記2b: アニメーション（スムーズスクロール＝GPU）時はサブピクセルのまま描いて
+        // 滑らかに保つ。即時スクロール（CPU）時のみ整数pxへ丸めて文字をくっきり＆グリフ
+        // 再ラスタライズを抑える。
+        let snap = |v: f32| if smooth_scroll_enabled() { v } else { v.round() };
         Vector::new(
             if let Some(horizontal) = direction.horizontal() {
-                self.offset_x
-                    .translation(bounds.width, content_bounds.width, horizontal.alignment)
-                    .round()
+                snap(self.offset_x.translation(
+                    bounds.width,
+                    content_bounds.width,
+                    horizontal.alignment,
+                ))
             } else {
                 0.0
             },
             if let Some(vertical) = direction.vertical() {
-                self.offset_y
-                    .translation(bounds.height, content_bounds.height, vertical.alignment)
-                    .round()
+                snap(self.offset_y.translation(
+                    bounds.height,
+                    content_bounds.height,
+                    vertical.alignment,
+                ))
             } else {
                 0.0
             },
@@ -1808,9 +1954,17 @@ impl Scrollbars {
                 None
             } else {
                 // min height for easier grabbing with super tall content
-                let scroller_height = (scrollbar_bounds.height * ratio).max(2.0);
-                let scroller_offset =
-                    translation.y * ratio * scrollbar_bounds.height / bounds.height;
+                // (Spica注記1: 2px -> 28px。巨大リストでもつまみを掴める大きさに保つ)
+                let scroller_height = (scrollbar_bounds.height * ratio).max(28.0);
+                // つまみの移動可能域へスクロール率を写像し、最小高でクランプしたつまみが
+                // 最大スクロール時もトラック内に収まるようにする。
+                let max_offset = content_bounds.height - bounds.height;
+                let scroller_offset = if max_offset > 0.0 {
+                    (translation.y / max_offset)
+                        * (scrollbar_bounds.height - scroller_height).max(0.0)
+                } else {
+                    0.0
+                };
 
                 let scroller_bounds = Rectangle {
                     x: bounds.x + bounds.width - total_scrollbar_width / 2.0 - scroller_width / 2.0,
@@ -1872,8 +2026,15 @@ impl Scrollbars {
                 None
             } else {
                 // min width for easier grabbing with extra wide content
-                let scroller_length = (scrollbar_bounds.width * ratio).max(2.0);
-                let scroller_offset = translation.x * ratio * scrollbar_bounds.width / bounds.width;
+                // (Spica注記1: 2px -> 28px)
+                let scroller_length = (scrollbar_bounds.width * ratio).max(28.0);
+                let max_offset = content_bounds.width - bounds.width;
+                let scroller_offset = if max_offset > 0.0 {
+                    (translation.x / max_offset)
+                        * (scrollbar_bounds.width - scroller_length).max(0.0)
+                } else {
+                    0.0
+                };
 
                 let scroller_bounds = Rectangle {
                     x: (scrollbar_bounds.x + scroller_offset).max(0.0),

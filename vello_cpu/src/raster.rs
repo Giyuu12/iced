@@ -90,7 +90,7 @@ impl Pipeline {
             },
         ));
 
-        renderer.set_transform(transform);
+        renderer.set_transform(crate::render_off() * transform);
 
         renderer.fill_rect(&crate::into_rect(Rectangle {
             x: 0.0,
